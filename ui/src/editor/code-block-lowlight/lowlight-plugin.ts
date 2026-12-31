@@ -88,6 +88,13 @@ function isFunction(param: any) {
   return typeof param === "function";
 }
 
+interface LowlightPluginState {
+  decorations: DecorationSet;
+  needsRefresh: boolean;
+}
+
+const REFRESH_META = "lowlightRefresh";
+
 export function LowlightPlugin({
   name,
   lowlight,
@@ -107,18 +114,20 @@ export function LowlightPlugin({
     );
   }
 
-  const lowlightPlugin: Plugin<any> = new Plugin({
+  const lowlightPlugin: Plugin<LowlightPluginState> = new Plugin({
     key: new PluginKey("custom-lowlight"),
 
     state: {
-      init: (_, { doc }) =>
-        getDecorations({
+      init: (_, { doc }): LowlightPluginState => ({
+        decorations: getDecorations({
           doc,
           name,
           lowlight,
           defaultLanguage,
         }),
-      apply: (transaction, decorationSet, oldState, newState) => {
+        needsRefresh: false,
+      }),
+      apply: (transaction, state, oldState, newState) => {
         const oldNodeName = oldState.selection.$head.parent.type.name;
         const newNodeName = newState.selection.$head.parent.type.name;
         const oldNodes = findChildren(
@@ -130,7 +139,7 @@ export function LowlightPlugin({
           (node) => node.type.name === name,
         );
 
-        if (
+        const shouldUpdate =
           transaction.docChanged &&
           // Apply decorations if:
           // selection includes named node,
@@ -156,24 +165,83 @@ export function LowlightPlugin({
                   );
                 })
               );
-            }))
-        ) {
-          return getDecorations({
-            doc: transaction.doc,
-            name,
-            lowlight,
-            defaultLanguage,
-          });
+            }));
+
+        if (shouldUpdate && transaction.getMeta("composition")) {
+          return {
+            decorations: state.decorations.map(
+              transaction.mapping,
+              transaction.doc,
+            ),
+            needsRefresh: true,
+          };
         }
 
-        return decorationSet.map(transaction.mapping, transaction.doc);
+        if (transaction.getMeta(REFRESH_META)) {
+          return state.needsRefresh
+            ? {
+                decorations: getDecorations({
+                  doc: transaction.doc,
+                  name,
+                  lowlight,
+                  defaultLanguage,
+                }),
+                needsRefresh: false,
+              }
+            : state;
+        }
+
+        if (shouldUpdate) {
+          return {
+            decorations: getDecorations({
+              doc: transaction.doc,
+              name,
+              lowlight,
+              defaultLanguage,
+            }),
+            needsRefresh: false,
+          };
+        }
+
+        return {
+          decorations: state.decorations.map(
+            transaction.mapping,
+            transaction.doc,
+          ),
+          needsRefresh: state.needsRefresh,
+        };
       },
     },
 
     props: {
       decorations(state) {
-        return lowlightPlugin.getState(state);
+        return lowlightPlugin.getState(state)?.decorations;
       },
+    },
+
+    view(view) {
+      let destroyed = false;
+
+      const onCompositionEnd = () => {
+        setTimeout(() => {
+          if (destroyed || view.composing) {
+            return;
+          }
+          if (!lowlightPlugin.getState(view.state)?.needsRefresh) {
+            return;
+          }
+          view.dispatch(view.state.tr.setMeta(REFRESH_META, true));
+        }, 0);
+      };
+
+      view.dom.addEventListener("compositionend", onCompositionEnd);
+
+      return {
+        destroy() {
+          destroyed = true;
+          view.dom.removeEventListener("compositionend", onCompositionEnd);
+        },
+      };
     },
   });
 
